@@ -582,6 +582,145 @@ def make_conditioned_pca_grid(
     return fig
 
 
+def make_marginalized_variance_plot(
+    centroids_by_shape: dict[int, tuple[np.ndarray, np.ndarray]],
+    global_pca: PCA,
+    global_pc_pair: tuple[int, int],
+    factor_name: str,
+    title_prefix: str = "",
+) -> tuple[go.Figure, dict]:
+    """Plot factor trajectory marginalized over shapes with +/-1 std shaded band.
+
+    Each shape's centroids are mean-centered first to remove the constant shape offset
+    (random intercept), isolating how much the *factor effect itself* varies across shapes
+    (random slope / interaction).
+    """
+    shape_ids = sorted(centroids_by_shape.keys())
+    # Find common factor values across all shapes
+    common_vals = set(centroids_by_shape[shape_ids[0]][0].tolist())
+    for s in shape_ids[1:]:
+        common_vals &= set(centroids_by_shape[s][0].tolist())
+    common_vals_arr = np.array(sorted(common_vals), dtype=np.float64)
+
+    aligned = []
+    for s in shape_ids:
+        vals, C = centroids_by_shape[s]
+        val_to_idx = {float(v): i for i, v in enumerate(vals)}
+        idx = [val_to_idx[float(v)] for v in common_vals_arr]
+        Cs = C[idx]
+        Cs = Cs - Cs.mean(axis=0, keepdims=True)
+        aligned.append(Cs)
+    # Shape: (n_shapes, n_vals, D)
+    stack = np.stack(aligned, axis=0)
+
+    # Full-space variance decomposition (across shapes vs. shared mean trajectory)
+    mean_traj = stack.mean(axis=0)  # (n_vals, D)
+    signal_var = float(np.mean(np.sum(mean_traj**2, axis=1)))
+    cross_shape_var = float(np.mean(np.sum((stack - mean_traj[None]) ** 2, axis=2)))
+    total_var = signal_var + cross_shape_var
+    stats = {
+        "factor": factor_name,
+        "signal_var": signal_var,
+        "cross_shape_var": cross_shape_var,
+        "cross_shape_var_ratio": cross_shape_var / total_var if total_var > 0 else 0.0,
+    }
+
+    # Project centered centroids into the top-2 factor-aligned global PCs (no PCA mean shift)
+    proj_stack = np.einsum("svd,kd->svk", stack, global_pca.components_[list(global_pc_pair)])
+    mean_proj = proj_stack.mean(axis=0)  # (n_vals, 2)
+    std_proj = proj_stack.std(axis=0)  # (n_vals, 2)
+
+    fig = make_subplots(
+        rows=1,
+        cols=2,
+        subplot_titles=(
+            f"Global PC{global_pc_pair[0] + 1} (mean ± 1 std across shapes)",
+            f"Global PC{global_pc_pair[1] + 1} (mean ± 1 std across shapes)",
+        ),
+    )
+
+    colors = [("rgba(31,119,180,1.0)", "rgba(31,119,180,0.22)"), ("rgba(255,127,14,1.0)", "rgba(255,127,14,0.22)")]
+    x_rev = common_vals_arr[::-1]
+    for col_idx in range(2):
+        line_c, fill_c = colors[col_idx]
+        mu = mean_proj[:, col_idx]
+        sd = std_proj[:, col_idx]
+        upper = mu + sd
+        lower = mu - sd
+        fig.add_trace(
+            go.Scatter(
+                x=np.concatenate([common_vals_arr, x_rev]),
+                y=np.concatenate([upper, lower[::-1]]),
+                fill="toself",
+                fillcolor=fill_c,
+                line=dict(color="rgba(0,0,0,0)"),
+                name=f"±1 std (PC{global_pc_pair[col_idx] + 1})",
+                hoverinfo="skip",
+            ),
+            row=1,
+            col=col_idx + 1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=common_vals_arr,
+                y=mu,
+                mode="lines+markers",
+                line=dict(color=line_c, width=2),
+                marker=dict(size=6),
+                name=f"Mean (PC{global_pc_pair[col_idx] + 1})",
+            ),
+            row=1,
+            col=col_idx + 1,
+        )
+        fig.update_xaxes(title_text=factor_name, row=1, col=col_idx + 1)
+        fig.update_yaxes(title_text=f"Centered Global PC{global_pc_pair[col_idx] + 1}", row=1, col=col_idx + 1)
+
+    fig.update_layout(
+        template="plotly_white",
+        title=(
+            f"{title_prefix} — {factor_name} marginalized over shapes "
+            f"(cross-shape var ratio={stats['cross_shape_var_ratio']:.3f})"
+        ),
+        height=420,
+        width=1150,
+        showlegend=False,
+        margin=dict(l=55, r=30, t=70, b=50),
+    )
+    return fig, stats
+
+
+def make_cross_shape_variance_summary(
+    var_stats: list[dict], title_prefix: str = ""
+) -> go.Figure:
+    factors = [r["factor"] for r in var_stats]
+    ratios = [r["cross_shape_var_ratio"] for r in var_stats]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                x=factors,
+                y=ratios,
+                text=[f"{v:.3f}" for v in ratios],
+                textposition="auto",
+                marker_color="#4C78A8",
+            )
+        ]
+    )
+    fig.update_layout(
+        template="plotly_white",
+        title=(
+            f"{title_prefix} — Cross-shape variance ratio by factor "
+            "(0 = shape-invariant, 1 = fully shape-dependent)"
+        ),
+        xaxis_title="Factor",
+        yaxis_title="Cross-shape Var / Total Factor Var",
+        yaxis=dict(range=[0.0, 1.05]),
+        height=420,
+        width=max(560, 110 * len(factors) + 140),
+    )
+    return fig
+
+
 def make_alignment_heatmap(
     shape_ids: list[int],
     mat: np.ndarray,
@@ -803,6 +942,7 @@ def run_analysis(
 
     # Conditioned per-shape PCA plots & cross-shape subspace alignment
     alignment_summary: dict[str, float] = {}
+    cross_shape_var_stats: list[dict] = []
     if shape_idx is not None:
         all_emb = (
             np.concatenate([train_embeddings, test_embeddings], axis=0)
@@ -858,6 +998,22 @@ def run_analysis(
             global_fig.write_html(str(run_dir / f"conditioned_pca_{fname}_global.html"))
             _try_write_image(global_fig, run_dir / f"conditioned_pca_{fname}_global.png")
 
+            marg_fig, v_stats = make_marginalized_variance_plot(
+                centroids_by_shape=centroids,
+                global_pca=pca,
+                global_pc_pair=pc_pair,
+                factor_name=fname,
+                title_prefix=title_prefix,
+            )
+            cross_shape_var_stats.append(v_stats)
+            marg_fig.write_html(str(run_dir / f"marginalized_over_shape_{fname}.html"))
+            _try_write_image(
+                marg_fig,
+                run_dir / f"marginalized_over_shape_{fname}.png",
+                width=1150,
+                height=420,
+            )
+
             shape_ids, mat = compute_subspace_alignment(centroids, rank=rank)
             off_diag = mat[~np.eye(len(shape_ids), dtype=bool)]
             alignment_summary[fname] = float(off_diag.mean()) if len(off_diag) > 0 else 1.0
@@ -885,6 +1041,23 @@ def run_analysis(
                 run_dir / f"subspace_alignment_{fname}.csv",
                 ["shape"] + s_labels,
                 align_rows,
+            )
+
+        if cross_shape_var_stats:
+            _write_csv(
+                run_dir / "cross_shape_variance_summary.csv",
+                ["factor", "signal_var", "cross_shape_var", "cross_shape_var_ratio"],
+                cross_shape_var_stats,
+            )
+            var_sum_fig = make_cross_shape_variance_summary(
+                cross_shape_var_stats, title_prefix=title_prefix
+            )
+            var_sum_fig.write_html(str(run_dir / "cross_shape_variance_summary.html"))
+            _try_write_image(
+                var_sum_fig,
+                run_dir / "cross_shape_variance_summary.png",
+                width=800,
+                height=420,
             )
 
     # Summary CSV
@@ -925,6 +1098,13 @@ def run_analysis(
                 )
     for fname, val in alignment_summary.items():
         summary_rows.append({"metric": f"mean_cross_shape_alignment_{fname}", "value": val})
+    for v_stats in cross_shape_var_stats:
+        summary_rows.append(
+            {
+                "metric": f"cross_shape_var_ratio_{v_stats['factor']}",
+                "value": v_stats["cross_shape_var_ratio"],
+            }
+        )
 
     _write_csv(run_dir / "linear_rep_summary.csv", ["metric", "value"], summary_rows)
 
