@@ -937,7 +937,6 @@ def run_analysis(
         rev_inter=rev_inter,
         title_prefix=title_prefix,
     )
-    diag_fig.write_html(str(run_dir / "diagnostics_overview.html"))
     _try_write_image(diag_fig, run_dir / "diagnostics_overview.png", width=1350, height=850)
 
     # Conditioned per-shape PCA plots & cross-shape subspace alignment
@@ -982,7 +981,6 @@ def run_analysis(
                 mode="local",
                 title_prefix=title_prefix,
             )
-            local_fig.write_html(str(run_dir / f"conditioned_pca_{fname}_local.html"))
             _try_write_image(local_fig, run_dir / f"conditioned_pca_{fname}_local.png")
 
             global_fig = make_conditioned_pca_grid(
@@ -995,7 +993,6 @@ def run_analysis(
                 global_pc_pair=pc_pair,
                 title_prefix=title_prefix,
             )
-            global_fig.write_html(str(run_dir / f"conditioned_pca_{fname}_global.html"))
             _try_write_image(global_fig, run_dir / f"conditioned_pca_{fname}_global.png")
 
             marg_fig, v_stats = make_marginalized_variance_plot(
@@ -1006,7 +1003,6 @@ def run_analysis(
                 title_prefix=title_prefix,
             )
             cross_shape_var_stats.append(v_stats)
-            marg_fig.write_html(str(run_dir / f"marginalized_over_shape_{fname}.html"))
             _try_write_image(
                 marg_fig,
                 run_dir / f"marginalized_over_shape_{fname}.png",
@@ -1026,7 +1022,6 @@ def run_analysis(
                 rank=rank,
                 title_prefix=title_prefix,
             )
-            align_fig.write_html(str(run_dir / f"subspace_alignment_{fname}.html"))
             _try_write_image(align_fig, run_dir / f"subspace_alignment_{fname}.png", width=800, height=700)
 
             s_labels = [
@@ -1052,7 +1047,6 @@ def run_analysis(
             var_sum_fig = make_cross_shape_variance_summary(
                 cross_shape_var_stats, title_prefix=title_prefix
             )
-            var_sum_fig.write_html(str(run_dir / "cross_shape_variance_summary.html"))
             _try_write_image(
                 var_sum_fig,
                 run_dir / "cross_shape_variance_summary.png",
