@@ -763,6 +763,172 @@ def make_alignment_heatmap(
     return fig
 
 
+def compute_cyclic_fourier_analysis(
+    embeddings: np.ndarray,
+    factor_values: np.ndarray,
+    factor_idx: int,
+    factor_name: str,
+    pca: PCA,
+    shape_idx: int | None = None,
+    shape_label_map=None,
+) -> tuple[go.Figure | None, list[dict]]:
+    """Compute Fourier harmonic power spectrum along a cyclic factor.
+
+    Produces:
+    - Global fraction of marginalized centroid variance at each harmonic m = 1..N//2
+    - Per-PC harmonic fraction heatmap for the top 20 global PCs
+    - Per-shape harmonic fraction heatmap (when shape_idx is available)
+    """
+    fvals = factor_values[:, factor_idx]
+    u_vals = np.sort(np.unique(fvals))
+    n_angles = len(u_vals)
+    if n_angles < 4:
+        return None, []
+
+    # Global centroids marginalized over all other factors
+    C_global = np.stack([embeddings[fvals == v].mean(axis=0) for v in u_vals], axis=0)
+    Cc = C_global - C_global.mean(axis=0, keepdims=True)
+    n_pcs = min(20, pca.components_.shape[0])
+    P_global = Cc @ pca.components_.T  # (n_angles, D)
+
+    # rfft along angle axis; double non-DC, non-Nyquist power so frequencies sum to 1.0
+    def _harmonic_power(arr: np.ndarray) -> np.ndarray:
+        F = np.fft.rfft(arr, axis=0)
+        mag2 = np.abs(F) ** 2
+        if n_angles % 2 == 0:
+            mag2[1:-1] *= 2.0
+        else:
+            mag2[1:] *= 2.0
+        return mag2[1:]  # drop DC (m=0), shape: (n_freq, ...)
+
+    freqs = np.arange(1, n_angles // 2 + 1)
+    pow_all_dims = _harmonic_power(P_global).sum(axis=1)  # (n_freq,)
+    total_pow = float(pow_all_dims.sum())
+    frac_global = pow_all_dims / total_pow if total_pow > 0 else np.zeros_like(pow_all_dims)
+
+    # Per-PC harmonic power (normalized within each PC's centroid variance)
+    pow_pc = _harmonic_power(P_global[:, :n_pcs])  # (n_freq, n_pcs)
+    pc_totals = pow_pc.sum(axis=0, keepdims=True)
+    frac_pc = np.where(pc_totals > 1e-12, pow_pc / np.maximum(pc_totals, 1e-12), 0.0)
+
+    # Per-shape harmonic spectrum
+    shape_labels: list[str] = []
+    frac_shapes: np.ndarray | None = None
+    if shape_idx is not None:
+        shapes = factor_values[:, shape_idx].astype(int)
+        u_shapes = np.sort(np.unique(shapes))
+        rows_s = []
+        for s in u_shapes:
+            s_mask = shapes == s
+            cs = []
+            for v in u_vals:
+                m = s_mask & (fvals == v)
+                if not np.any(m):
+                    break
+                cs.append(embeddings[m].mean(axis=0))
+            if len(cs) != n_angles:
+                continue
+            Cs = np.stack(cs, axis=0)
+            Cs = Cs - Cs.mean(axis=0, keepdims=True)
+            ps = _harmonic_power(Cs).sum(axis=1)
+            st = float(ps.sum())
+            rows_s.append(ps / st if st > 0 else np.zeros_like(ps))
+            lbl = (
+                str(shape_label_map(np.array([s]))[0])
+                if shape_label_map is not None
+                else f"Shape {s}"
+            )
+            shape_labels.append(lbl)
+        if rows_s:
+            frac_shapes = np.stack(rows_s, axis=0)  # (n_shapes, n_freq)
+
+    # Build figure
+    has_shapes = frac_shapes is not None
+    fig = make_subplots(
+        rows=1,
+        cols=3 if has_shapes else 2,
+        subplot_titles=(
+            (
+                "Global Centroid Power by Harmonic m",
+                f"Per-PC Harmonic Share (Top {n_pcs} PCs)",
+                "Per-Shape Harmonic Share",
+            )
+            if has_shapes
+            else (
+                "Global Centroid Power by Harmonic m",
+                f"Per-PC Harmonic Share (Top {n_pcs} PCs)",
+            )
+        ),
+        horizontal_spacing=0.07,
+    )
+
+    fig.add_trace(
+        go.Bar(
+            x=[f"m={m}" for m in freqs],
+            y=frac_global,
+            text=[f"{v:.2f}" for v in frac_global],
+            textposition="auto",
+            marker_color="#4C78A8",
+            showlegend=False,
+        ),
+        row=1,
+        col=1,
+    )
+    fig.update_yaxes(title_text="Fraction of Centroid Variance", range=[0, 1.05], row=1, col=1)
+    fig.update_xaxes(title_text="Harmonic Frequency m", row=1, col=1)
+
+    fig.add_trace(
+        go.Heatmap(
+            z=frac_pc.T,
+            x=[f"m={m}" for m in freqs],
+            y=[f"PC{j + 1}" for j in range(n_pcs)],
+            zmin=0.0,
+            zmax=1.0,
+            colorscale="Viridis",
+            showscale=(not has_shapes),
+            colorbar=dict(title="Share") if not has_shapes else None,
+        ),
+        row=1,
+        col=2,
+    )
+    fig.update_xaxes(title_text="Harmonic Frequency m", row=1, col=2)
+
+    if has_shapes and frac_shapes is not None:
+        fig.add_trace(
+            go.Heatmap(
+                z=frac_shapes,
+                x=[f"m={m}" for m in freqs],
+                y=shape_labels,
+                zmin=0.0,
+                zmax=1.0,
+                colorscale="Viridis",
+                text=np.round(frac_shapes, 2),
+                texttemplate="%{text}",
+                colorbar=dict(title="Share"),
+            ),
+            row=1,
+            col=3,
+        )
+        fig.update_xaxes(title_text="Harmonic Frequency m", row=1, col=3)
+
+    fig.update_layout(
+        template="plotly_white",
+        title=(
+            f"Fourier Harmonic Spectrum — '{factor_name}' "
+            f"({n_angles} angles; m=1: 360°, m=2: 180°, m=4: 90°)"
+        ),
+        height=520,
+        width=1550 if has_shapes else 1050,
+        margin=dict(l=55, r=60, t=70, b=55),
+    )
+
+    spec_rows = [
+        {"harmonic_m": int(m), "period_deg": 360.0 / float(m), "global_power_frac": float(frac_global[i])}
+        for i, m in enumerate(freqs)
+    ]
+    return fig, spec_rows
+
+
 def _write_csv(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -908,6 +1074,49 @@ def run_analysis(
         alpha=ridge_alpha,
     )
 
+    # Nonlinear (one-hot binned) R^2 for discrete cyclic factors on the full val split
+    # Captures ALL harmonics/nonlinearities at once (e.g. m=2, m=4 on rotation_y)
+    cat_cyclic_r2_per_pc: dict[str, np.ndarray] = {}
+    nl_Z_fit_blocks = []
+    nl_Z_val_blocks = []
+    has_cyclic_binned = False
+    for fi, fname in enumerate(factor_names):
+        if np.std(fac_fit[:, fi]) < 1e-8:
+            continue
+        if fname in ALL_CYCLIC_FACTORS and len(np.unique(fac_fit[:, fi])) <= 64:
+            has_cyclic_binned = True
+            cats = np.sort(np.unique(fac_fit[:, fi])).reshape(-1, 1)
+            enc = OneHotEncoder(
+                categories=[cats.ravel()], sparse_output=False, handle_unknown="ignore"
+            ).fit(cats)
+            oh_fit = enc.transform(fac_fit[:, fi].reshape(-1, 1))
+            oh_val = enc.transform(fac_val[:, fi].reshape(-1, 1))
+            nl_Z_fit_blocks.append(oh_fit)
+            nl_Z_val_blocks.append(oh_val)
+            # Single-factor nonlinear R^2 per PC
+            reg = Ridge(alpha=ridge_alpha).fit(oh_fit, P_fit)
+            pred = reg.predict(oh_val)
+            var_val = np.var(P_val, axis=0)
+            mse_val = np.mean((P_val - pred) ** 2, axis=0)
+            cat_cyclic_r2_per_pc[fname] = np.clip(
+                np.where(var_val > 1e-12, 1.0 - mse_val / var_val, 0.0), 0.0, 1.0
+            )
+        else:
+            nl_Z_fit_blocks.append(fit_per_factor[fname][0])
+            nl_Z_val_blocks.append(val_per_factor[fname][0])
+
+    rev_nl_cyclic = None
+    if has_cyclic_binned:
+        _logger.info("Computing reverse predictivity with binned (all-harmonic) cyclic factors...")
+        rev_nl_cyclic = compute_reverse_predictivity(
+            Z_train=np.concatenate(nl_Z_fit_blocks, axis=1),
+            P_train=P_fit,
+            Z_val=np.concatenate(nl_Z_val_blocks, axis=1),
+            P_val=P_val,
+            explained_var=evr,
+            alpha=ridge_alpha,
+        )
+
     # Write per_pc_metrics.csv
     cum_var = np.cumsum(evr)
     per_pc_rows = []
@@ -922,10 +1131,14 @@ def run_analysis(
         if rev_inter is not None:
             row["rev_r2_interaction_id"] = float(rev_inter["per_pc_r2_id"][j])
             row["cum_rev_r2_interaction_id"] = float(rev_inter["cum_r2_id"][j])
+        if rev_nl_cyclic is not None:
+            row["rev_r2_nonlinear_cyclic_id"] = float(rev_nl_cyclic["per_pc_r2_id"][j])
         if "per_pc_r2_ood" in rev_add:
             row["rev_r2_additive_ood"] = float(rev_add["per_pc_r2_ood"][j])
         for fname, arr in single_r2_per_pc.items():
             row[f"single_r2_{fname}"] = float(arr[j])
+        for fname, arr in cat_cyclic_r2_per_pc.items():
+            row[f"single_r2_binned_{fname}"] = float(arr[j])
         per_pc_rows.append(row)
     _write_csv(run_dir / "per_pc_metrics.csv", list(per_pc_rows[0].keys()), per_pc_rows)
 
@@ -1010,6 +1223,29 @@ def run_analysis(
                 height=420,
             )
 
+            if is_cyclic:
+                f_fig, spec_rows = compute_cyclic_fourier_analysis(
+                    embeddings=all_emb,
+                    factor_values=all_fac,
+                    factor_idx=fi,
+                    factor_name=fname,
+                    pca=pca,
+                    shape_idx=shape_idx,
+                    shape_label_map=shape_label_map,
+                )
+                if f_fig is not None and spec_rows:
+                    _write_csv(
+                        run_dir / f"fourier_spectrum_{fname}.csv",
+                        ["harmonic_m", "period_deg", "global_power_frac"],
+                        spec_rows,
+                    )
+                    _try_write_image(
+                        f_fig,
+                        run_dir / f"fourier_analysis_{fname}.png",
+                        width=1550,
+                        height=520,
+                    )
+
             shape_ids, mat = compute_subspace_alignment(centroids, rank=rank)
             off_diag = mat[~np.eye(len(shape_ids), dtype=bool)]
             alignment_summary[fname] = float(off_diag.mean()) if len(off_diag) > 0 else 1.0
@@ -1076,6 +1312,18 @@ def run_analysis(
                 "value": rev_inter["total_r2_id"] - rev_add["total_r2_id"],
             }
         )
+    if rev_nl_cyclic is not None:
+        summary_rows.append(
+            {"metric": "rev_r2_nonlinear_cyclic_id", "value": rev_nl_cyclic["total_r2_id"]}
+        )
+        summary_rows.append(
+            {
+                "metric": "rev_r2_nonlinear_cyclic_gain_id",
+                "value": rev_nl_cyclic["total_r2_id"] - rev_add["total_r2_id"],
+            }
+        )
+    for fname, arr in cat_cyclic_r2_per_pc.items():
+        summary_rows.append({"metric": f"pc1_single_r2_binned_{fname}", "value": float(arr[0])})
     if "total_r2_ood" in rev_add:
         summary_rows.append({"metric": "rev_r2_additive_ood", "value": rev_add["total_r2_ood"]})
     if P_ood is not None:
