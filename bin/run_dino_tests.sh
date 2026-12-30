@@ -15,10 +15,16 @@ uv run python -m scripts.analyze_hf_latents \
   --dataset_name pentominos_colored_black_background \
   --model_id facebook/dinov2-small \
   --batch_size 256 \
-  --sample_size 10000
+  --sample_size 100000 \
+  --run_umap \
+  --umap_n_neighbors 150 \
+  --output_dir plots/colored_pentominos/dinov2-small
 
 uv run python -m scripts.analyze_hf_latents \
   --dataset_name pentominos_3d \
   --model_id facebook/dinov2-small \
   --batch_size 256 \
-  --sample_size 10000
+  --sample_size 100000 \
+  --run_umap \
+  --umap_n_neighbors 150 \
+  --output_dir plots/pentominos_3d/dinov2-small
