@@ -27,10 +27,10 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.decomposition import PCA
-from sklearn.linear_model import Ridge
+from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, r2_score
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from torch.utils.data import DataLoader, Subset
 from transformers import AutoConfig, AutoImageProcessor, AutoModel
 
@@ -191,19 +191,46 @@ def compute_forward_vs_k(
             if np.allclose(y_tr, 0.0):
                 continue
             y_va, _ = val_per_factor[fname]
-            reg = Ridge(alpha=alpha)
-            reg.fit(X_tr, y_tr)
-            val_score = _score_prediction(y_va, reg.predict(X_va), kind)
-            row = {
-                "k": k,
-                "factor": fname,
-                "kind": kind,
-                "id_val_score": val_score,
-                "metric": "accuracy" if kind == "categorical" else "r2",
-            }
-            if X_oo is not None and ood_per_factor is not None:
-                y_oo, _ = ood_per_factor[fname]
-                row["ood_test_score"] = _score_prediction(y_oo, reg.predict(X_oo), kind)
+            if kind == "categorical":
+                scaler = StandardScaler()
+                X_tr_s = scaler.fit_transform(X_tr)
+                X_va_s = scaler.transform(X_va)
+                clf = LogisticRegression(
+                    C=1.0 / max(alpha, 1e-12),
+                    solver="lbfgs",
+                    max_iter=500,
+                )
+                y_tr_lbl = np.argmax(y_tr, axis=1)
+                y_va_lbl = np.argmax(y_va, axis=1)
+                clf.fit(X_tr_s, y_tr_lbl)
+                val_score = float(accuracy_score(y_va_lbl, clf.predict(X_va_s)))
+                row = {
+                    "k": k,
+                    "factor": fname,
+                    "kind": kind,
+                    "id_val_score": val_score,
+                    "metric": "accuracy",
+                }
+                if X_oo is not None and ood_per_factor is not None:
+                    y_oo, _ = ood_per_factor[fname]
+                    X_oo_s = scaler.transform(X_oo)
+                    row["ood_test_score"] = float(
+                        accuracy_score(np.argmax(y_oo, axis=1), clf.predict(X_oo_s))
+                    )
+            else:
+                reg = Ridge(alpha=alpha)
+                reg.fit(X_tr, y_tr)
+                val_score = _score_prediction(y_va, reg.predict(X_va), kind)
+                row = {
+                    "k": k,
+                    "factor": fname,
+                    "kind": kind,
+                    "id_val_score": val_score,
+                    "metric": "r2",
+                }
+                if X_oo is not None and ood_per_factor is not None:
+                    y_oo, _ = ood_per_factor[fname]
+                    row["ood_test_score"] = _score_prediction(y_oo, reg.predict(X_oo), kind)
             rows.append(row)
     return rows
 
